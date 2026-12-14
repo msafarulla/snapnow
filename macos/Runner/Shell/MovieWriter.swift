@@ -96,6 +96,8 @@ final class MovieWriter {
     // MARK: Encoding
 
     enum Codec: String { case hevc = "HEVC", h264 = "H.264" }
+    /// Set once HEVC has hung on this Mac during a recording (the file stopped growing): recordings use H.264 from then on.
+    static let avoidHEVCKey = "recordingAvoidHEVC"
 
     /// Whether this Mac encodes HEVC in hardware (Apple silicon and most Intel Macs from 2017 on). Recordings use HEVC then
     /// (about 40 % smaller than H.264 for the same picture), else H.264.
@@ -143,13 +145,14 @@ final class MovieWriter {
         ]
     }
 
-    init(url: URL, width: Int, height: Int, systemAudio: Bool, microphone: Bool, quality: RecordingQuality = .standard) throws {
+    init(url: URL, width: Int, height: Int, systemAudio: Bool, microphone: Bool, quality: RecordingQuality = .standard,
+         codec forced: Codec? = nil) throws {
         self.url = url
         let w = try AVAssetWriter(outputURL: url, fileType: .mov)
         w.movieFragmentInterval = CMTime(seconds: 2, preferredTimescale: 600)
         w.shouldOptimizeForNetworkUse = false
         // HEVC when this Mac encodes it in hardware and the writer takes the settings; H.264 otherwise
-        var codec: Codec = Self.hevcInHardware ? .hevc : .h264
+        var codec: Codec = forced ?? (Self.hevcInHardware && !UserDefaults.standard.bool(forKey: Self.avoidHEVCKey) ? .hevc : .h264)
         var settings = Self.videoSettings(width: width, height: height, quality: quality, codec: codec)
         if codec == .hevc && !w.canApply(outputSettings: settings, forMediaType: .video) {
             codec = .h264
@@ -192,6 +195,11 @@ final class MovieWriter {
     }
 
     var isWriting: Bool { failure == nil && writer.status == .writing }
+    /// For the recorder's trouble log: the writer's own state when nothing is being written.
+    var state: [String: Any] {
+        ["status": writer.status.rawValue, "error": writer.error.map { "\($0)" } ?? "", "videoReady": video.isReadyForMoreMediaData,
+         "pictureWaiting": waitingPicture != nil, "secondsSinceWrite": min(Date().timeIntervalSince(lastWrite), 1e9), "encoder": encoder]
+    }
 
     /// The one format a sound track is written from: 48 kHz float, stereo for the computer's sound, mono for the microphone.
     static func trackFormat(_ track: Track) -> AVAudioFormat {

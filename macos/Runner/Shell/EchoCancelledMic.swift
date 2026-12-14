@@ -1,5 +1,6 @@
 import AVFoundation
 import CoreMedia
+import CoreAudio
 
 /// The microphone with the computer's own sound taken out of it, for a recording that has the system audio and the
 /// microphone both: a speaker that plays what is being recorded is heard by the microphone a moment later, and without this
@@ -17,6 +18,9 @@ final class EchoCancelledMic: @unchecked Sendable {   // its state is touched fr
     private(set) var isRunning = false
     /// The format voice processing delivers (several channels on some Macs; the first is the processed voice), for diagnostics.
     private(set) var inputFormat: AVAudioFormat?
+    // The input device and its gain before voice processing touched it, so the shared microphone is handed back as the user set it.
+    private var savedDevice: AudioDeviceID?
+    private var savedVolume: Float32?
 
     init(sink: @escaping (CMSampleBuffer) -> Void) {
         self.sink = sink
@@ -27,8 +31,15 @@ final class EchoCancelledMic: @unchecked Sendable {   // its state is touched fr
     func start() throws {
         guard !isRunning else { return }
         let input = engine.inputNode
+        // Remember the shared microphone's gain before voice processing runs: its automatic gain control otherwise drives the
+        // device's input volume down (so a call app on the same microphone sends the user quiet), and it does not put it back.
+        savedDevice = Self.defaultInputDevice()
+        if let d = savedDevice { savedVolume = Self.inputVolume(d) }
         try input.setVoiceProcessingEnabled(true)
         input.isVoiceProcessingBypassed = false
+        // (The canceller's automatic gain control is left ON: it is what lifts the voice to an audible level in the track; turning
+        //  it off made the processed voice vanish from the recording. The shared microphone's gain is protected by the save/restore
+        //  below instead.)
         // Voice processing lowers the other apps' sound while it runs (so a call is heard over music). `.min` is the least macOS
         // offers: measured here, the speakers and the system-audio track are still about 9 dB quieter (the default ducks ~31 dB,
         // advanced ducking no less). That is the price of the canceller; Prefs.echoCancel turns it off.
@@ -53,6 +64,8 @@ final class EchoCancelledMic: @unchecked Sendable {   // its state is touched fr
             throw error
         }
         isRunning = true
+        // Voice processing / starting the engine can still knock the device's input gain down; set it back to what the user had.
+        Self.restoreInputVolumeIfLowered(savedDevice, savedVolume)
         // A new default microphone or a changed sample rate stops the engine: start it again
         configObserver = NotificationCenter.default.addObserver(forName: .AVAudioEngineConfigurationChange, object: engine, queue: .main) { [weak self] _ in
             guard let self, self.isRunning, !self.engine.isRunning else { return }
@@ -68,9 +81,61 @@ final class EchoCancelledMic: @unchecked Sendable {   // its state is touched fr
         engine.inputNode.removeTap(onBus: 0)
         engine.stop()
         try? engine.inputNode.setVoiceProcessingEnabled(false)
+        // Hand the shared microphone back as the user had it — only when it is still lower than then, so a deliberate change
+        // made while recording is left alone.
+        Self.restoreInputVolumeIfLowered(savedDevice, savedVolume)
+        savedDevice = nil
+        savedVolume = nil
     }
 
     enum EchoError: Error { case noInput }
+
+    // MARK: - keeping the shared microphone's gain
+
+    /// The system's current default input device, or nil if there is none.
+    private static func defaultInputDevice() -> AudioDeviceID? {
+        var id = AudioDeviceID(0)
+        var size = UInt32(MemoryLayout<AudioDeviceID>.size)
+        var addr = AudioObjectPropertyAddress(mSelector: kAudioHardwarePropertyDefaultInputDevice,
+                                              mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
+        let err = AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &addr, 0, nil, &size, &id)
+        return err == noErr && id != 0 ? id : nil
+    }
+
+    /// The device's input volume scalar (0...1), trying the master element then channel 1.
+    private static func inputVolume(_ dev: AudioDeviceID) -> Float32? {
+        for element in [kAudioObjectPropertyElementMain, 1] {
+            var vol = Float32(0)
+            var size = UInt32(MemoryLayout<Float32>.size)
+            var addr = AudioObjectPropertyAddress(mSelector: kAudioDevicePropertyVolumeScalar,
+                                                  mScope: kAudioObjectPropertyScopeInput, mElement: element)
+            if AudioObjectHasProperty(dev, &addr),
+               AudioObjectGetPropertyData(dev, &addr, 0, nil, &size, &vol) == noErr { return vol }
+        }
+        return nil
+    }
+
+    /// Sets the device's input volume scalar (0...1) on whichever element carries it.
+    private static func setInputVolume(_ dev: AudioDeviceID, _ v: Float32) {
+        for element in [kAudioObjectPropertyElementMain, 1] {
+            var vol = v
+            var addr = AudioObjectPropertyAddress(mSelector: kAudioDevicePropertyVolumeScalar,
+                                                  mScope: kAudioObjectPropertyScopeInput, mElement: element)
+            var settable = DarwinBoolean(false)
+            if AudioObjectHasProperty(dev, &addr),
+               AudioObjectIsPropertySettable(dev, &addr, &settable) == noErr, settable.boolValue {
+                AudioObjectSetPropertyData(dev, &addr, 0, nil, UInt32(MemoryLayout<Float32>.size), &vol)
+                return
+            }
+        }
+    }
+
+    /// Restores the saved input gain on the SAME saved device, but only when the current value is meaningfully lower (the
+    /// canceller lowered it) — so a volume the user or another app raised while recording is left alone.
+    private static func restoreInputVolumeIfLowered(_ dev: AudioDeviceID?, _ saved: Float32?) {
+        guard let dev, let saved, let now = inputVolume(dev), now < saved - 0.02 else { return }
+        setInputVolume(dev, saved)
+    }
 
     private func deliver(_ buffer: AVAudioPCMBuffer, at when: AVAudioTime) {
         let time = when.isHostTimeValid ? CMClockMakeHostTimeFromSystemUnits(when.hostTime) : CMClockGetTime(CMClockGetHostTimeClock())

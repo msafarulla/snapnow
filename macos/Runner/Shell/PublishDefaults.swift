@@ -120,6 +120,7 @@ final class PublishDefaults {
         "sharedDefaults.lastAppliedId": "bookkeeping: the publish applied last on this Mac",
         "sharedDefaults.lastApplied": "bookkeeping: when and from which Mac defaults were applied here",
         "sharedDefaults.lastPublished": "bookkeeping: the newest publish seen in the folder",
+        "recordingAvoidHEVC": "HEVC hung during a recording on this Mac, so this Mac records in H.264 (hardware state of this Mac)",
         // excluded-keys:end
     ]
 

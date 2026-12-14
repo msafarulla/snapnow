@@ -763,7 +763,8 @@ final class Shell: NSObject, NSMenuDelegate, NSPopoverDelegate {
         case .stalled:
             updateRecordingTime()
             NSSound(named: "Funk")?.play()
-            Toast.show("Not recording: nothing new has been written for 5 seconds", symbol: "exclamationmark.triangle.fill", lasting: true)
+            Toast.show("Not recording: nothing new has been written for 5 seconds", symbol: "exclamationmark.triangle.fill",
+                       footnote: "Restarting the screen capture; the recording goes on in the same file.", lasting: true)
         case .resumed:
             updateRecordingTime()
             Toast.show("Recording again", symbol: "record.circle.fill")

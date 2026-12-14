@@ -72,6 +72,15 @@ final class Recorder: NSObject, SCStreamOutput, SCStreamDelegate {
     private var finalizing = false                 // the movie is being closed; no new recording until it is done
     private var waiters: [() -> Void] = []
     private var stillsHidingOverlays = 0
+    // What the capture was started with, so a capture that stops delivering can be replaced inside the same recording
+    private var streamSetup: (config: SCStreamConfiguration, displayID: CGDirectDisplayID, system: Bool, mic: Bool)?
+    private var restarting = false
+    private var restartAttempts = 0        // in the current trouble; back to 0 once frames are written again
+    private var lastRestartAt = Date.distantPast
+    private(set) var captureRestarts = 0   // in this recording (status.json, the end's record)
+    // What the movie file was opened with, so a writer that stops taking pictures can be replaced by a new file (a new part)
+    private var writerSetup: (width: Int, height: Int, system: Bool, mic: Bool, quality: RecordingQuality)?
+    private(set) var parts: [URL] = []      // earlier parts of this recording, already closed
 
     var isRecording: Bool { health == .starting || health == .recording || health == .stalled }
     var isFinishing: Bool { finalizing }
@@ -89,6 +98,7 @@ final class Recorder: NSObject, SCStreamOutput, SCStreamDelegate {
     private var syntheticTimer: DispatchSourceTimer?   // tests only
     private var closing = false
     private var frozen = false          // diagnostics: drop everything, as a hung capture would
+    private var wedgedWriter = false    // diagnostics: the stall outlives a new capture, as a hung writer would
     private var lastSize: Int64 = 0
 
     // Progress, written on the queue, read on the main thread
@@ -100,6 +110,8 @@ final class Recorder: NSObject, SCStreamOutput, SCStreamDelegate {
         var lastGrowth = Date.distantPast
         var failure: String?
         var failureDetail: String?     // the capture's error domain and code, for the end's record
+        var streamID: ObjectIdentifier?   // the capture now feeding the movie (an old one's late error is ignored)
+        var streamLost: String?           // that capture ended with an error; a new one is tried before the recording fails
     }
     private let lock = NSLock()
     private var progress = Progress()
@@ -245,6 +257,8 @@ final class Recorder: NSObject, SCStreamOutput, SCStreamDelegate {
         // The file itself (tracks, fragments, keeping it going on a still screen): MovieWriter
         if echoMic != nil { withMic = true }
         let w = try MovieWriter(url: movie, width: width, height: height, systemAudio: withSystem, microphone: withMic, quality: quality)
+        writerSetup = (width, height, withSystem, withMic, quality)
+        parts = []
         RecordingMarker.write(movie, started: startedAt ?? Date())
 
         var s: SCStream?
@@ -254,12 +268,17 @@ final class Recorder: NSObject, SCStreamOutput, SCStreamDelegate {
             if withSystem { try made.addStreamOutput(self, type: .audio, sampleHandlerQueue: queue) }
             if withMic, #available(macOS 15.0, *) { try made.addStreamOutput(self, type: .microphone, sampleHandlerQueue: queue) }
             s = made
+            streamSetup = (config, displayID, withSystem, withMic && echoMic == nil)
+        } else {
+            streamSetup = nil
         }
+        captureRestarts = 0; restartAttempts = 0; restarting = false; lastRestartAt = .distantPast
+        if let s { update { $0.streamID = ObjectIdentifier(s) } }
 
         queue.sync {
             self.stream = s; self.display = display; self.movieWriter = w; self.url = movie
             self.callbacks = [:]; self.lastCallback = Date(); self.sawIdleFrames = false
-            self.closing = false; self.frozen = false; self.lastSize = 0
+            self.closing = false; self.frozen = false; self.wedgedWriter = false; self.lastSize = 0
             self.startHeartbeat()
             if synthetic { self.startSyntheticFrames(width: width, height: height) }
         }
@@ -423,8 +442,116 @@ final class Recorder: NSObject, SCStreamOutput, SCStreamDelegate {
 
     func stream(_ stream: SCStream, didStopWithError error: Error) {
         let e = error as NSError
-        update { if $0.failureDetail == nil { $0.failureDetail = "\(e.domain) \(e.code)" } }
-        fail("the screen capture stopped (\(error.localizedDescription))")
+        let reason = "the screen capture stopped (\(error.localizedDescription))"
+        var current = true
+        update {
+            current = $0.streamID == nil || $0.streamID == ObjectIdentifier(stream)
+            if current && $0.failureDetail == nil { $0.failureDetail = "\(e.domain) \(e.code)" }
+        }
+        guard current else { return }   // a capture already replaced: its end does not matter
+        // Stopped by the user from macOS's own capture menu: that is an end, not a fault to work around
+        if e.domain == SCStreamErrorDomain && e.code == SCStreamError.userStopped.rawValue { fail(reason); return }
+        NSLog("SnapNow recorder: the capture ended (\(e.domain) \(e.code)); a new one will be started")
+        update { $0.streamLost = reason }
+    }
+
+    /// The movie writer has stopped taking pictures (a new capture did not help): the movie so far is closed as it is (playable,
+    /// with its transcript) and the recording goes on in a new file, "… part N", encoded as H.264 in case the HEVC encoder is
+    /// what hangs. Main thread.
+    private func newPart(because why: String) {
+        guard let setup = writerSetup, isRecording, !finalizing, !restarting, let current = queue.sync(execute: { url }) else { return }
+        restarting = true
+        lastRestartAt = Date()
+        restartAttempts += 1
+        let base = (parts.first ?? current).deletingPathExtension().lastPathComponent
+        let next = current.deletingLastPathComponent().appendingPathComponent("\(base) part \(parts.count + 2).mov")
+        defer { restarting = false }
+        do {
+            let w = try MovieWriter(url: next, width: setup.width, height: setup.height, systemAudio: setup.system, microphone: setup.mic,
+                                    quality: setup.quality, codec: .h264)
+            let old: MovieWriter? = queue.sync {
+                let o = self.movieWriter
+                self.movieWriter = w; self.url = next; self.lastSize = 0; self.frozen = false; self.wedgedWriter = false
+                return o
+            }
+            update { $0.lastGrowth = Date() }
+            parts.append(current)
+            RecordingMarker.write(next, started: startedAt ?? Date())
+            captureRestarts += 1
+            NSLog("SnapNow recorder: new part \(next.lastPathComponent) (\(why))")
+            troubleLog("new part \(next.lastPathComponent)")
+            // The old writer may be stuck: it is closed off the recorder's queue and never waited for
+            DispatchQueue.global(qos: .utility).async {
+                old?.finish(at: CMClockGetTime(CMClockGetHostTimeClock())) {
+                    DispatchQueue.main.async {
+                        SnapLiteNative.shared?.invoke("capturesChanged")
+                        if FileManager.default.fileExists(atPath: current.path) { Transcripts.shared.make(current, manual: false) }
+                    }
+                }
+            }
+        } catch {
+            NSLog("SnapNow recorder: a new part could not be started: \(Self.describe(error))")
+            troubleLog("new part failed: \(Self.describe(error))")
+        }
+    }
+
+    /// ~/Library/Application Support/SnapNow/recorder-trouble.log (last 300 lines): what the capture and the writer were doing
+    /// when nothing was written. The managed laptop's system log cannot be read, so this is where a stall can be traced.
+    private func troubleLog(_ what: String) {
+        let d = diagnosticsSnapshot
+        let w = queue.sync { movieWriter?.state } ?? [:]
+        let info: [String: Any] = ["callbacks": d["callbacks"] ?? [:], "sawIdleFrames": d["sawIdleFrames"] ?? false,
+                                   "secondsSinceCaptureDelivered": d["secondsSinceCaptureDelivered"] ?? -1, "writer": w,
+                                   "writerStats": d["writer"] ?? [:], "parts": parts.count, "restarts": captureRestarts]
+        let json = (try? JSONSerialization.data(withJSONObject: info, options: [.sortedKeys])).flatMap { String(data: $0, encoding: .utf8) } ?? "{}"
+        let line = "\(ISO8601DateFormatter().string(from: Date())) pid \(getpid()) \(what) \(json)"
+        let file = Self.endsLog.deletingLastPathComponent().appendingPathComponent("recorder-trouble.log")
+        let old = ((try? String(contentsOf: file, encoding: .utf8)) ?? "").split(separator: "\n").suffix(299).map(String.init)
+        try? ((old + [line]).joined(separator: "\n") + "\n").write(to: file, atomically: true, encoding: .utf8)
+    }
+
+    /// Replaces the capture with a new one on the same display and area, writing on into the same movie. Main thread.
+    private func restartCapture(because why: String) {
+        guard let setup = streamSetup, isRecording, !finalizing, !restarting else {
+            if streamSetup == nil, let lost = snapshot().streamLost { fail(lost) }
+            return
+        }
+        restarting = true
+        lastRestartAt = Date()
+        restartAttempts += 1
+        let attempt = restartAttempts
+        NSLog("SnapNow recorder: restarting the screen capture (\(why)), attempt \(attempt)")
+        Task { @MainActor in
+            defer { self.restarting = false }
+            do {
+                let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
+                guard let found = content.displays.first(where: { $0.displayID == setup.displayID }) else {
+                    throw RecorderError(text: "the display is not available")
+                }
+                let hidden = self.overlayWindowIDs
+                let filter = SCContentFilter(display: found, excludingWindows: content.windows.filter { hidden.contains($0.windowID) })
+                let made = SCStream(filter: filter, configuration: setup.config, delegate: self)
+                try made.addStreamOutput(self, type: .screen, sampleHandlerQueue: self.queue)
+                if setup.system { try made.addStreamOutput(self, type: .audio, sampleHandlerQueue: self.queue) }
+                if setup.mic, #available(macOS 15.0, *) { try made.addStreamOutput(self, type: .microphone, sampleHandlerQueue: self.queue) }
+                try await made.startCapture()
+                guard self.isRecording, !self.finalizing else { try? await made.stopCapture(); return }   // stopped meanwhile
+                let old: SCStream? = self.queue.sync {
+                    let o = self.stream
+                    self.stream = made; self.display = found
+                    if !self.wedgedWriter { self.frozen = false }
+                    self.lastCallback = Date(); self.sawIdleFrames = false
+                    return o
+                }
+                self.update { $0.streamID = ObjectIdentifier(made); $0.streamLost = nil; $0.failureDetail = nil }
+                self.appliedExclusions = Set(content.windows.map(\.windowID)).intersection(hidden)
+                self.captureRestarts += 1
+                NSLog("SnapNow recorder: the screen capture was restarted (\(why))")
+                try? await old?.stopCapture()
+            } catch {
+                NSLog("SnapNow recorder: restarting the capture failed: \(Self.describe(error))")
+            }
+        }
     }
 
     // MARK: Health and UI (main thread)
@@ -444,6 +571,10 @@ final class Recorder: NSObject, SCStreamOutput, SCStreamDelegate {
         guard health == .starting || health == .recording || health == .stalled else { return }
         let p = snapshot()
         if let reason = p.failure { endUnexpectedly(reason); return }
+        if let lost = p.streamLost, !restarting, health != .starting {
+            if restartAttempts >= 3 { endUnexpectedly(lost); return }
+            restartCapture(because: lost)
+        }
         switch health {
         case .starting:
             if p.firstFrame {
@@ -463,8 +594,27 @@ final class Recorder: NSObject, SCStreamOutput, SCStreamDelegate {
         case .stalled:
             if !isStalled(p) {
                 health = .recording
+                if restartAttempts > 0 { troubleLog("writing again after \(restartAttempts) attempt(s)") }
+                restartAttempts = 0
                 hud?.setState(.recording)
                 onEvent?(.resumed)
+            } else if !restarting, restartAttempts < 10, Date().timeIntervalSince(lastRestartAt) > 6 {
+                // Nothing written for 5 s: the capture has usually stopped delivering (a screen share starting or ending, a
+                // display change). A new capture goes on writing into the same movie; the gap shows the last picture.
+                troubleLog("stalled, attempt \(restartAttempts + 1)")
+                // Pictures still going into the writer but the file not growing: the encoder or the file is stuck, not the
+                // capture (work laptop 2026-12-07: HEVC accepted every frame for 30 s and none reached the file). A new part at once.
+                let writerStuck = Date().timeIntervalSince(p.lastAppend) < 2
+                if writerStuck || restartAttempts % 2 == 1 {
+                    if writerStuck, queue.sync(execute: { movieWriter?.encoder.hasPrefix("HEVC") ?? false }) {
+                        UserDefaults.standard.set(true, forKey: MovieWriter.avoidHEVCKey)   // from now on this Mac records H.264
+                    }
+                    newPart(because: writerStuck ? "the file stopped growing while pictures were written" : "nothing was written for 5 s after a new capture")
+                }
+                else { restartCapture(because: "nothing was written for 5 s") }
+            } else if restarting == false, restartAttempts >= 10, Date().timeIntervalSince(lastRestartAt) > 6 {
+                lastRestartAt = Date()
+                troubleLog("still stalled after \(restartAttempts) attempts")
             }
         default: break
         }
@@ -535,10 +685,12 @@ final class Recorder: NSObject, SCStreamOutput, SCStreamDelegate {
         var entry: [String: Any] = ["at": ISO8601DateFormatter().string(from: Date()), "pid": Int(getpid()), "source": source,
                                     "kind": unexpected ? "unexpected" : "stopped", "movieSeconds": (seconds * 100).rounded() / 100]
         if let detail { entry["detail"] = detail }
+        entry["captureRestarts"] = captureRestarts
         if let path = queue.sync(execute: { url?.path }) { entry["movie"] = path }
         lastEnd = entry
         let line = "\(entry["at"]!) pid \(getpid()) \(unexpected ? "UNEXPECTED" : "stopped") after \(String(format: "%.1f", seconds)) s: \(source)"
             + (detail.map { " (\($0))" } ?? "")
+            + (captureRestarts > 0 ? " [capture restarted \(captureRestarts)x\(parts.isEmpty ? "" : ", \(parts.count + 1) parts")]" : "")
         NSLog("SnapNow recorder: recording ended: \(line)")
         Self.appendEndLog(line)
         RecorderTestControl.recordingEnded()
@@ -671,7 +823,8 @@ final class Recorder: NSObject, SCStreamOutput, SCStreamDelegate {
     func diagnostic(_ action: String) {
         switch action {
         case "stall": queue.async { self.frozen = true }
-        case "resume": queue.async { self.frozen = false }
+        case "resume": queue.async { self.frozen = false; self.wedgedWriter = false }
+        case "wedge": queue.async { self.frozen = true; self.wedgedWriter = true }
         case "drop": fail("the screen capture stopped (simulated)")
         default: break
         }
