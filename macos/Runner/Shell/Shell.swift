@@ -29,7 +29,7 @@ final class Shell: NSObject, NSMenuDelegate, NSPopoverDelegate {
     private let drawNowItem = NSMenuItem(title: "Start Draw Mode Now", action: #selector(drawNow), keyEquivalent: "")
     private let drawPermItem = NSMenuItem(title: "", action: #selector(fixDrawPermission), keyEquivalent: "")
     private let matrixItem = NSMenuItem(title: "Matrix Rain", action: #selector(toggleMatrixRain), keyEquivalent: "")
-    private let altHandItem = NSMenuItem(title: "Option+Click Hand", action: #selector(toggleAltHand), keyEquivalent: "")
+    private let altHandItem = NSMenuItem(title: "Shift+Click Hand", action: #selector(toggleAltHand), keyEquivalent: "")
     private let recorder = Recorder.shared
     private var signalSources: [DispatchSourceSignal] = []
     /// The signal that asked the app to quit, if one did (a recording's end says so).

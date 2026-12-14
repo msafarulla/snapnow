@@ -56,7 +56,7 @@ enum Prefs {
     static let echoCancel = "recordEchoCancel"              // on by default, no setting: with both sounds, the microphone has the echo taken out
     static let transcribe = "transcribeRecordings"          // on by default: a transcript after every recording
     static let transcriptLanguage = "transcriptLanguage"    // a language identifier; empty = the system language
-    /// Option+click anywhere shows the pointing hand (same as my browser automation). Default on.
+    /// Shift+click anywhere shows the pointing hand (Option+click until 1.88.23). Default on.
     static let altClickHand = "altClickHand"
     /// Double-tap Option freezes the screen and opens it full-screen in the editor for drawing (session mode). Default on.
     static let liveDraw = "liveDrawMode"
