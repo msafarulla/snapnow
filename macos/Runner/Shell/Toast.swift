@@ -200,8 +200,8 @@ enum CountdownHUD {
 
 
 /// Shift+click (Shift alone, no other modifier) anywhere on screen pops a pointing-hand emoji at the click: it scales in,
-/// swings 45 degrees about its fingertip, holds about three seconds, then fades. Was Option+click until 1.88.23;
-/// the browser automation no longer has its own copy (engineer 2026-12-14: SnapNow feature only). The global mouse monitor needs no extra permission; clicks inside
+/// swings 45 degrees about its fingertip, holds about three seconds, then fades. Was Option+click until 1.88.23.
+/// The global mouse monitor needs no extra permission; clicks inside
 /// SnapNow's own windows are not shown. Menu toggle "Shift+Click Hand" (default on).
 final class AltClickHand {
     static let shared = AltClickHand()

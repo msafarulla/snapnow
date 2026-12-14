@@ -603,7 +603,7 @@ final class Recorder: NSObject, SCStreamOutput, SCStreamDelegate {
                 // display change). A new capture goes on writing into the same movie; the gap shows the last picture.
                 troubleLog("stalled, attempt \(restartAttempts + 1)")
                 // Pictures still going into the writer but the file not growing: the encoder or the file is stuck, not the
-                // capture (work laptop 2026-12-07: HEVC accepted every frame for 30 s and none reached the file). A new part at once.
+                // capture (2026-12-07: HEVC accepted every frame for 30 s and none reached the file). A new part at once.
                 let writerStuck = Date().timeIntervalSince(p.lastAppend) < 2
                 if writerStuck || restartAttempts % 2 == 1 {
                     if writerStuck, queue.sync(execute: { movieWriter?.encoder.hasPrefix("HEVC") ?? false }) {
